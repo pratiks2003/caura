@@ -14,7 +14,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, ClassVar
 
 import httpx
 
@@ -141,6 +141,82 @@ class Caura:
             transport=transport,
         )
         self.set_session(session_id)
+
+    # POST paths that are reads: safe to retry on response errors too.
+    _READ_POSTS: ClassVar[frozenset[str]] = frozenset()
+
+    # POST paths that are metered/idempotent at the connection level only.
+    _CONNECT_RETRY_POSTS: ClassVar[frozenset[str]] = frozenset(
+        {"/api/v1/search", "/api/v1/recall"}
+    )
+
+    _RETRYABLE_STATUSES: ClassVar[frozenset[int]] = frozenset({429, 502, 503, 504})
+
+    @staticmethod
+    def _retry_after_seconds(header_value: str) -> float | None:
+        """Parse a ``Retry-After`` header; return seconds or ``None`` if unparseable/invalid."""
+        stripped = header_value.strip()
+        # Try numeric first.
+        try:
+            val = float(stripped)
+            if math.isfinite(val) and val >= 0:
+                return val
+            return None
+        except ValueError:
+            pass
+        # Try HTTP-date.
+        try:
+            dt = parsedate_to_datetime(stripped)
+            delta = (dt - datetime.now(timezone.utc)).total_seconds()
+            if math.isfinite(delta) and delta >= 0:
+                return delta
+            return None
+        except Exception:
+            return None
+
+    def _request_with_retry(
+        self,
+        method: str,
+        path: str,
+        *,
+        retryable_on_response: bool,
+        retryable_on_connect: bool,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Shared retry loop used by ``_request``."""
+        attempt = 0
+        while True:
+            try:
+                response = self._http.request(method, path, **kwargs)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                if retryable_on_connect and attempt < self.retries:
+                    delay = min(self.retry_backoff * (2**attempt), self.max_retry_delay)
+                    time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise TransportError(str(exc)) from exc
+            except (httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.WriteTimeout) as exc:
+                raise TransportError(str(exc)) from exc
+            except httpx.TransportError as exc:
+                raise TransportError(str(exc)) from exc
+
+            if response.status_code in self._RETRYABLE_STATUSES and retryable_on_response and attempt < self.retries:
+                retry_after: float | None = None
+                raw_ra = response.headers.get("Retry-After")
+                if raw_ra is not None:
+                    retry_after = self._retry_after_seconds(raw_ra)
+                if retry_after is not None and retry_after > self.max_retry_delay:
+                    # Surface immediately so the caller gets retry_after info.
+                    return response
+                delay = min(
+                    retry_after if retry_after is not None else self.retry_backoff * (2**attempt),
+                    self.max_retry_delay,
+                )
+                time.sleep(delay)
+                attempt += 1
+                continue
+
+            return response
 
     def set_session(self, session_id: str | None) -> None:
         """Put later calls in an agent session (``X-Caura-Session-Id``), or in none.
@@ -294,6 +370,7 @@ class Caura:
         response = self._request("GET", "/api/v1/health")
         self._raise_for_status(response)
         return self._json(response)
+
 
     def stats(self) -> Stats:
         """Deployment-wide counters for the landing-page status bar (GET /api/v1/stats).
